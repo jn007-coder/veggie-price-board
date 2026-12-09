@@ -1,4 +1,4 @@
-﻿from datetime import datetime, timedelta
+from datetime import datetime, timedelta
 import json
 import os
 import time
@@ -467,20 +467,42 @@ def load_data():
         sh, gsheet_error = get_gsheet_spreadsheet()
         if sh is not None:
             ws = sh.sheet1
-            records = ws.get_all_records()
-            if not records:
+            raw_values = ws.get_all_values(value_render_option="UNFORMATTED_VALUE")
+            if len(raw_values) <= 1:
                 return pd.DataFrame(columns=COLUMNS), True, None
-            df = pd.DataFrame(records)
+
+            headers = raw_values[0]
+            rows = raw_values[1:]
+            df = pd.DataFrame(rows, columns=headers)
+
             for col in COLUMNS:
                 if col not in df.columns:
                     df[col] = None
             df = df[COLUMNS]
-            df["날짜"] = pd.to_datetime(df["날짜"])
-            df["입력중량"] = pd.to_numeric(df["입력중량"], errors="coerce")
-            df["환산중량_kg"] = pd.to_numeric(df["환산중량_kg"], errors="coerce")
-            df["총금액_PHP"] = pd.to_numeric(df["총금액_PHP"], errors="coerce")
-            df["kg당단가_PHP"] = pd.to_numeric(df["kg당단가_PHP"], errors="coerce")
-            return df.dropna(subset=["날짜", "품목", "kg당단가_PHP"]), True, None
+
+            df = df[df["품목"].astype(str).str.strip() != ""].copy()
+            if df.empty:
+                return pd.DataFrame(columns=COLUMNS), True, None
+
+            def parse_gsheet_date(val):
+                if isinstance(val, (int, float)):
+                    return pd.to_datetime("1899-12-30") + pd.to_timedelta(int(val), unit="D")
+                return pd.to_datetime(str(val), errors="coerce")
+
+            df["날짜"] = df["날짜"].apply(parse_gsheet_date)
+            df["id"] = pd.to_numeric(df["id"], errors="coerce")
+
+            for num_col in ["입력중량", "환산중량_kg", "총금액_PHP", "kg당단가_PHP"]:
+                df[num_col] = (
+                    df[num_col]
+                    .astype(str)
+                    .str.replace("₱", "", regex=False)
+                    .str.replace(",", "", regex=False)
+                    .str.strip()
+                )
+                df[num_col] = pd.to_numeric(df[num_col], errors="coerce")
+
+            return df.dropna(subset=["날짜", "품목", "kg당단가_PHP"]).reset_index(drop=True), True, None
     except Exception as e:
         gsheet_error = str(e)
 
