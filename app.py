@@ -978,7 +978,7 @@ def render_home_view():
 
     st.divider()
 
-    st.markdown("#### 📉 최근 7일 하락률 TOP 3 (평소보다 싼 채소)")
+    st.markdown("#### 📉 최근 7일 하락률 TOP 3")
     real_down = sorted(
         [m for m in pool_7d if m["status_type"] == "down"],
         key=lambda x: x["pct"],
