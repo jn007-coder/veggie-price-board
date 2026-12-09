@@ -1,0 +1,5 @@
+﻿.streamlit/secrets.toml
+veggie_prices_db.csv
+veggie_config.json
+__pycache__/
+*.pyc
