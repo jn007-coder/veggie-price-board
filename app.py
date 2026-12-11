@@ -51,17 +51,20 @@ STORE_SHEET_MAP = {
     "store2": {"data": "매장2_데이터", "summary": "매장2_요약", "csv": "veggie_prices_store2.csv"},
 }
 
+INPUT_UNITS = ["kg", "g", "박스", "자루", "포대"]
+BASE_UNITS = ["kg", "박스", "자루", "포대"]
+
 COLUMNS = [
     "id",
     "날짜",
     "품목",
-    "기준단위",      # "kg" 또는 "박스"
-    "입력수량",      # 입력한 숫자 (예: 10, 500, 3)
-    "입력단위",      # "kg", "g", "박스"
-    "환산수량",      # 기준단위 환산값 (kg 또는 박스 수)
+    "기준단위",      # "kg", "박스", "자루", "포대"
+    "입력수량",      # 입력한 숫자
+    "입력단위",      # "kg", "g", "박스", "자루", "포대"
+    "환산수량",      # 기준단위 환산값
     "총금액_PHP",
-    "기준단가_PHP",  # 1kg당 단가 또는 1박스당 단가
-    "비고",          # 규격 메모 (예: 10kg/박스, 24개입)
+    "기준단가_PHP",  # 1기준단위당 단가
+    "비고",          # 규격 메모 (예: 10kg/박스, 25kg/포대, 24개입)
 ]
 
 
@@ -74,8 +77,8 @@ def load_config():
             "store1": "매장 A",
             "store2": "매장 B",
         },
-        "decimal_places": 1,  # 1: 소수점 첫째 자리 (₱120.0), 0: 정수 (₱120)
-        "warn_ratio": 3.0,    # 급등/급락 경고 배율
+        "decimal_places": 1,
+        "warn_ratio": 3.0,
         "hidden_items": {
             "store1": [],
             "store2": [],
@@ -395,9 +398,9 @@ def update_summary_worksheet(sh, store_key, df_clean):
         if not df_clean.empty:
             for item_name in sorted(df_clean["품목"].dropna().unique().tolist()):
                 sub_all = df_clean[df_clean["품목"] == item_name].sort_values(["날짜", "id"]).reset_index(drop=True)
-                latest = sub_all.iloc[-1]
-                base_u = str(latest["기준단위"])
-                sub = sub_all[sub_all["기준단위"] == base_u].reset_index(drop=True)
+                dom_unit = get_dominant_base_unit(sub_all)
+                sub = sub_all[sub_all["기준단위"] == dom_unit].reset_index(drop=True)
+                latest = sub.iloc[-1]
                 latest_p = float(latest["기준단가_PHP"])
                 latest_d = pd.to_datetime(latest["날짜"]).strftime("%Y-%m-%d")
 
@@ -414,7 +417,7 @@ def update_summary_worksheet(sh, store_key, df_clean):
 
                 summary_rows.append([
                     item_name,
-                    base_u,
+                    dom_unit,
                     latest_d,
                     round(latest_p, 1),
                     pct,
@@ -656,7 +659,7 @@ def save_data(store_key, df):
 
 
 # ==========================================
-# 3. 포맷팅 및 시세 계산 유틸리티
+# 3. 포맷팅, 단위 환산 및 시세 계산 유틸리티
 # ==========================================
 def fmt_php(val, dec=1):
     if pd.isna(val):
@@ -672,14 +675,71 @@ def fmt_qty(q, unit):
     return f"{q:g}{unit}"
 
 
-def compute_item_metrics(df, item_name, recent_only=True):
-    """품목별 현재 기준단가, 직전 대비 등락률, 평균 대비 등락률, 스파크라인 계산"""
+def convert_input_to_base(qty_val, unit_val, total_php):
+    """입력 수량/단위/총금액을 기준단위('kg', '박스', '자루', '포대') 및 기준단가로 환산"""
+    u = str(unit_val).strip()
+    if u == "g":
+        base_unit = "kg"
+        converted_qty = float(qty_val) / 1000.0
+    elif u in ["박스", "자루", "포대"]:
+        base_unit = u
+        converted_qty = float(qty_val)
+    else:
+        base_unit = "kg"
+        u = "kg"
+        converted_qty = float(qty_val)
+
+    unit_price = (float(total_php) / converted_qty) if converted_qty > 0 else 0.0
+    return base_unit, u, converted_qty, unit_price
+
+
+def get_dominant_base_unit(sub_item_sorted):
+    """품목 기록 중 가장 많이 구매한 기준단위를 반환 (동점일 경우 가장 최근 기록의 기준단위 우선)"""
+    if sub_item_sorted.empty:
+        return "kg"
+    counts = sub_item_sorted["기준단위"].value_counts()
+    max_cnt = counts.max()
+    top_units = counts[counts == max_cnt].index.tolist()
+    if len(top_units) == 1:
+        return str(top_units[0])
+    # 동점이면 역순으로 훑어 가장 최근에 등장한 기준단위 선택
+    for _, row in sub_item_sorted.iloc[::-1].iterrows():
+        if row["기준단위"] in top_units:
+            return str(row["기준단위"])
+    return str(sub_item_sorted.iloc[-1]["기준단위"])
+
+
+def check_unit_mismatch(df_store, item_name, selected_base_unit):
+    """기존에 구매한 이력이 있는 품목인데 기준단위가 다를 때 안내 메시지 반환"""
+    if df_store.empty or not item_name:
+        return None
+    sub = df_store[df_store["품목"] == item_name].sort_values(["날짜", "id"])
+    if sub.empty:
+        return None
+    dom_unit = get_dominant_base_unit(sub)
+    if dom_unit != selected_base_unit:
+        dom_cnt = int((sub["기준단위"] == dom_unit).sum())
+        return (
+            f"ℹ️ [{item_name}]은 기존에 '{dom_unit}' 단위 구매 이력({dom_cnt}건)이 많습니다. "
+            f"현재 '{selected_base_unit}' 단위로 입력 중이며, 같은 기준 단위끼리만 평균·등락률이 비교됩니다."
+        )
+    return None
+
+
+def compute_item_metrics(df, item_name, recent_only=True, forced_base_unit=None):
+    """품목별 주력 기준단위 기준 단가, 평균 대비 등락률, 직전 대비 등락률, 스파크라인 계산"""
     sub_item = df[df["품목"] == item_name].sort_values(["날짜", "id"]).reset_index(drop=True)
     if sub_item.empty:
         return None
 
-    base_unit = str(sub_item.iloc[-1]["기준단위"])
+    unit_counts = sub_item["기준단위"].value_counts().to_dict()
+    dominant_unit = get_dominant_base_unit(sub_item)
+    base_unit = forced_base_unit if (forced_base_unit in BASE_UNITS and forced_base_unit in unit_counts) else dominant_unit
+
     sub = sub_item[sub_item["기준단위"] == base_unit].reset_index(drop=True)
+    if sub.empty:
+        sub = sub_item.copy().reset_index(drop=True)
+        base_unit = str(sub.iloc[-1]["기준단위"])
 
     today = pd.to_datetime(datetime.now().date())
     cutoff_7d = today - timedelta(days=7)
@@ -689,7 +749,6 @@ def compute_item_metrics(df, item_name, recent_only=True):
     latest = target.iloc[-1]
     latest_price = float(latest["기준단가_PHP"])
 
-    # 전체 평균 단가 대비 비교 (비싼지 싼지 직관 판단용)
     avg_all_price = float(sub["기준단가_PHP"].mean())
     avg_diff_pct = ((latest_price - avg_all_price) / avg_all_price * 100.0) if avg_all_price > 0 else 0.0
     if len(sub) < 2:
@@ -705,7 +764,6 @@ def compute_item_metrics(df, item_name, recent_only=True):
         avg_status_type = "down"
         avg_badge_text = f"평균 대비 {avg_diff_pct:.1f}%"
 
-    # 직전 구매일 대비 등락률
     if len(sub) >= 2:
         prev = sub.iloc[-2]
         prev_price = float(prev["기준단가_PHP"])
@@ -736,6 +794,9 @@ def compute_item_metrics(df, item_name, recent_only=True):
     return {
         "품목": item_name,
         "base_unit": base_unit,
+        "dominant_unit": dominant_unit,
+        "unit_counts": unit_counts,
+        "has_multiple_units": len(unit_counts) > 1,
         "latest_price": latest_price,
         "avg_all_price": avg_all_price,
         "avg_diff_pct": avg_diff_pct,
@@ -821,6 +882,8 @@ if "lock_until" not in st.session_state:
     st.session_state.lock_until = 0.0
 if "selected_item" not in st.session_state:
     st.session_state.selected_item = None
+if "detail_unit_override" not in st.session_state:
+    st.session_state.detail_unit_override = None
 if "use_all_fallback" not in st.session_state:
     st.session_state.use_all_fallback = False
 if "expand_briefing" not in st.session_state:
@@ -833,6 +896,8 @@ if "expand_down3" not in st.session_state:
     st.session_state.expand_down3 = False
 if "edit_row_id" not in st.session_state:
     st.session_state.edit_row_id = None
+if "bulk_extra_rows" not in st.session_state:
+    st.session_state.bulk_extra_rows = 0
 
 cfg = load_config()
 dec = cfg["decimal_places"]
@@ -860,10 +925,8 @@ if show_admin_portal:
                 unsafe_allow_html=True,
             )
 else:
-    # 사장님 일반 조회 링크: 불필요한 관리자 배지/메뉴 없이 깔끔한 제목만 표시
     st.markdown("### 🥬 야채·과일 시세판")
 
-# 상단 매장 선택 바 (매장 1 / 매장 2)
 s_col1, s_col2 = st.columns(2)
 with s_col1:
     btn1_type = "primary" if st.session_state.active_store == "store1" else "secondary"
@@ -871,6 +934,7 @@ with s_col1:
         if st.session_state.active_store != "store1":
             st.session_state.active_store = "store1"
             st.session_state.selected_item = None
+            st.session_state.detail_unit_override = None
             st.session_state.edit_row_id = None
             st.session_state.use_all_fallback = False
             st.rerun()
@@ -880,6 +944,7 @@ with s_col2:
         if st.session_state.active_store != "store2":
             st.session_state.active_store = "store2"
             st.session_state.selected_item = None
+            st.session_state.detail_unit_override = None
             st.session_state.edit_row_id = None
             st.session_state.use_all_fallback = False
             st.rerun()
@@ -905,27 +970,57 @@ elif show_admin_portal:
         label_visibility="collapsed",
     )
 else:
-    # 사장님용 링크(?admin=1 미포함)에서는 상단 탭 메뉴 자체를 숨기고 바로 시세 홈만 렌더링
     active_tab = "📊 시세 홈"
 
 st.divider()
 
 
 # ==========================================
-# 6. 화면 A: 품목 상세 차트 화면 (평균 기준선 포함)
+# 6. 화면 A: 품목 상세 차트 화면 (최다 구매 기준 단위 우선 + 평균 기준선)
 # ==========================================
 def render_detail_view(item_name):
     if st.button("← 시세 홈으로 돌아가기"):
         st.session_state.selected_item = None
+        st.session_state.detail_unit_override = None
         st.rerun()
 
-    m = compute_item_metrics(df, item_name, recent_only=False)
+    sub_item_raw = df[df["품목"] == item_name].sort_values(["날짜", "id"])
+    if sub_item_raw.empty:
+        st.warning("해당 품목의 데이터가 없습니다.")
+        return
+
+    dom_unit = get_dominant_base_unit(sub_item_raw)
+    unit_counts = sub_item_raw["기준단위"].value_counts().to_dict()
+    available_units = [u for u in BASE_UNITS if u in unit_counts]
+
+    if len(available_units) > 1:
+        other_summary = ", ".join(
+            f"'{u}' {cnt}건" for u, cnt in unit_counts.items() if u != dom_unit
+        )
+        st.info(
+            f"ℹ️ [{item_name}]은 '{dom_unit}' 구매 이력({unit_counts[dom_unit]}건)이 가장 많아 기본 단위로 표시했습니다. "
+            f"({other_summary} 별도 집계)"
+        )
+        cur_override = st.session_state.detail_unit_override
+        if cur_override not in available_units:
+            cur_override = dom_unit
+        picked_unit = st.radio(
+            "차트 기준 단위 선택",
+            available_units,
+            index=available_units.index(cur_override),
+            horizontal=True,
+        )
+        st.session_state.detail_unit_override = picked_unit
+    else:
+        picked_unit = dom_unit
+
+    m = compute_item_metrics(df, item_name, recent_only=False, forced_base_unit=picked_unit)
     if m is None:
         st.warning("해당 품목의 데이터가 없습니다.")
         return
 
     unit_lbl = m["base_unit"]
-    st.subheader(f"📈 [{current_store_name}] {item_name} 시세 상세")
+    st.subheader(f"📈 [{current_store_name}] {item_name} 시세 상세 ({unit_lbl} 기준)")
 
     avg_badge_html = render_badge_html(m["avg_status_type"], m["avg_badge_text"])
     prev_badge_html = render_badge_html(m["status_type"], m["badge_text"])
@@ -1004,7 +1099,6 @@ def render_detail_view(item_name):
             name="구매 단가",
         )
     )
-    # 평균 단가 점선(기준선) 추가
     fig.add_hline(
         y=period_avg_v,
         line_dash="dash",
@@ -1045,10 +1139,9 @@ def render_detail_view(item_name):
 
 
 # ==========================================
-# 7. 화면 B: 시세 홈 (최상단 최근 구매 브리핑 + 평균 대비 배지)
+# 7. 화면 B: 시세 홈
 # ==========================================
 def render_item_card(m, key_prefix, override_badge=None):
-    # 기본 배지는 '평균 대비'를 우선 보여주어 비싼지 싼지 바로 판단 가능하게 함
     if override_badge:
         primary_type, primary_text = override_badge
     else:
@@ -1093,11 +1186,11 @@ def render_item_card(m, key_prefix, override_badge=None):
         st.write("")
         if st.button("차트", key=f"{current_store}_{key_prefix}_{m['품목']}", use_container_width=True):
             st.session_state.selected_item = m["품목"]
+            st.session_state.detail_unit_override = None
             st.rerun()
 
 
 def render_recent_purchase_briefing(visible_df):
-    """사장님이 앱을 열자마자 가장 최근 구매일의 총 매입액과 구매 품목을 한눈에 보는 섹션"""
     latest_date_val = visible_df["날짜"].max()
     latest_day_df = (
         visible_df[visible_df["날짜"] == latest_date_val]
@@ -1139,7 +1232,7 @@ def render_recent_purchase_briefing(visible_df):
         u_str = r["기준단위"]
         memo_str = f" · {r['비고']}" if str(r.get("비고", "")).strip() else ""
 
-        m_info = compute_item_metrics(visible_df, item_nm, recent_only=False)
+        m_info = compute_item_metrics(visible_df, item_nm, recent_only=False, forced_base_unit=u_str)
         avg_badge = (
             render_badge_html(m_info["avg_status_type"], m_info["avg_badge_text"])
             if m_info is not None
@@ -1168,6 +1261,7 @@ def render_recent_purchase_briefing(visible_df):
         with c_b2:
             if st.button("상세", key=f"{current_store}_brief_{r['id']}_{idx}", use_container_width=True):
                 st.session_state.selected_item = item_nm
+                st.session_state.detail_unit_override = u_str
                 st.rerun()
 
     if len(latest_day_df) > 5:
@@ -1196,7 +1290,7 @@ def render_home_view():
 
     search_q = st.text_input(
         "품목 검색",
-        placeholder=f"🔍 [{current_store_name}] 품목 검색 (예: 당근, 무, 사과, 배)",
+        placeholder=f"🔍 [{current_store_name}] 품목 검색 (예: 당근, 무, 사과, 배, 양파)",
         label_visibility="collapsed",
     ).strip()
 
@@ -1211,7 +1305,6 @@ def render_home_view():
                 render_item_card(m, "search")
         return
 
-    # 1. 홈 최상단: 최근 구매 브리핑 (오늘/최근일 입력 내역 즉시 확인)
     render_recent_purchase_briefing(visible_df)
     st.divider()
 
@@ -1237,7 +1330,6 @@ def render_home_view():
     ]
     metrics_list = [m for m in metrics_list if m is not None]
 
-    # 2. 자주 사는 품목 TOP 7
     st.markdown(f"#### ⭐ [{current_store_name}] 자주 사는 품목 TOP 7")
     freq_sorted = sorted(
         metrics_list, key=lambda x: (x["count_total"], x["latest_date"]), reverse=True
@@ -1256,7 +1348,6 @@ def render_home_view():
 
     pool_7d = [m for m in metrics_list if m["has_7d"]] if recent_mode else metrics_list
 
-    # 3. 평소 평균 대비 비싼 품목 / 상승률 TOP 3
     st.markdown("#### 📈 평소 평균보다 비싼 품목 TOP 3")
     real_up = sorted(
         [m for m in pool_7d if m["avg_status_type"] == "up"],
@@ -1288,7 +1379,6 @@ def render_home_view():
 
     st.divider()
 
-    # 4. 평소 평균 대비 저렴한 품목 TOP 3
     st.markdown("#### 📉 평소 평균보다 저렴한 품목 TOP 3")
     real_down = sorted(
         [m for m in pool_7d if m["avg_status_type"] == "down"],
@@ -1319,7 +1409,7 @@ def render_home_view():
 
 
 # ==========================================
-# 8. 화면 C: 관리자 로그인 / 입력 관리
+# 8. 화면 C: 관리자 로그인 / 입력 관리 (단건 + 엑셀 표 일괄 입력)
 # ==========================================
 def render_admin_login():
     st.subheader("🔐 관리자 인증")
@@ -1347,17 +1437,8 @@ def render_admin_login():
                 st.error(f"비밀번호가 일치하지 않습니다. ({st.session_state.login_fails}/5)")
 
 
-def render_entry_manage_view():
+def render_single_entry_form(existing_items):
     global df
-    st.markdown(
-        f'<div style="background:#ECFDF5; border:1px solid #6EE7B7; color:#065F46; '
-        f'padding:8px 12px; border-radius:8px; font-weight:700; font-size:14px; margin-bottom:10px;">'
-        f'🏪 현재 [{current_store_name}] 시세 입력 및 내역 관리 중'
-        f"</div>",
-        unsafe_allow_html=True,
-    )
-
-    existing_items = sorted(df["품목"].dropna().unique().tolist()) if not df.empty else []
 
     edit_row = None
     if st.session_state.edit_row_id is not None and not df.empty:
@@ -1369,7 +1450,7 @@ def render_entry_manage_view():
     default_date = edit_row["날짜"].date() if edit_row is not None else datetime.now().date()
     default_item = edit_row["품목"] if edit_row is not None else ""
 
-    input_date = st.date_input("날짜", value=default_date)
+    input_date = st.date_input("날짜", value=default_date, key="single_date")
 
     col_p1, col_p2 = st.columns([1.2, 1.8])
     with col_p1:
@@ -1377,12 +1458,14 @@ def render_entry_manage_view():
             "기존 품목 빠른 선택",
             ["(직접 입력)"] + existing_items,
             index=(existing_items.index(default_item) + 1) if default_item in existing_items else 0,
+            key="single_pick_item",
         )
     with col_p2:
         typed_item = st.text_input(
             "품목명 (새 품목 자동 저장)",
             value=default_item if picked_existing == "(직접 입력)" else picked_existing,
-            placeholder="예: 당근, 무, 사과, 배",
+            placeholder="예: 당근, 무, 사과, 배, 양파",
+            key="single_typed_item",
         )
 
     final_item_name = " ".join(typed_item.strip().split())
@@ -1392,41 +1475,36 @@ def render_entry_manage_view():
         auto_unit = str(edit_row["입력단위"])
     elif final_item_name in existing_items:
         item_hist = df[df["품목"] == final_item_name].sort_values(["날짜", "id"])
-        last_base = str(item_hist.iloc[-1]["기준단위"])
-        auto_unit = "박스" if last_base == "박스" else "kg"
+        auto_unit = get_dominant_base_unit(item_hist)
 
-    unit_options = ["kg", "g", "박스"]
-    default_unit_idx = unit_options.index(auto_unit) if auto_unit in unit_options else 0
+    default_unit_idx = INPUT_UNITS.index(auto_unit) if auto_unit in INPUT_UNITS else 0
     default_qty = float(edit_row["입력수량"]) if edit_row is not None else 1.0
     default_price = float(edit_row["총금액_PHP"]) if edit_row is not None else 0.0
     default_note = str(edit_row.get("비고", "")) if edit_row is not None else ""
 
     col_w1, col_w2, col_w3 = st.columns([1.2, 0.9, 1.3])
     with col_w1:
-        qty_label = "박스 수" if auto_unit == "박스" else "수량 / 중량"
-        qty_val = st.number_input(qty_label, min_value=0.0, value=default_qty, step=1.0)
+        qty_label = "수량" if auto_unit in ["박스", "자루", "포대"] else "수량 / 중량"
+        qty_val = st.number_input(qty_label, min_value=0.0, value=default_qty, step=1.0, key="single_qty")
     with col_w2:
-        unit_val = st.selectbox("단위", unit_options, index=default_unit_idx)
+        unit_val = st.selectbox("단위", INPUT_UNITS, index=default_unit_idx, key="single_unit")
     with col_w3:
-        total_php = st.number_input("총 지불 금액 (₱)", min_value=0.0, value=default_price, step=10.0)
+        total_php = st.number_input("총 지불 금액 (₱)", min_value=0.0, value=default_price, step=10.0, key="single_price")
 
     memo_val = st.text_input(
         "규격 / 비고 메모 (선택)",
         value=default_note,
-        placeholder="예: 10kg/박스, 24개입, 상등급 등",
+        placeholder="예: 10kg/박스, 25kg/포대, 24개입 등",
+        key="single_memo",
     ).strip()
 
-    if unit_val == "박스":
-        base_unit = "박스"
-        converted_qty = qty_val
-    elif unit_val == "g":
-        base_unit = "kg"
-        converted_qty = qty_val / 1000.0
-    else:
-        base_unit = "kg"
-        converted_qty = qty_val
+    base_unit, clean_in_unit, converted_qty, preview_unit_price = convert_input_to_base(
+        qty_val, unit_val, total_php
+    )
 
-    preview_unit_price = (total_php / converted_qty) if converted_qty > 0 else 0.0
+    mismatch_msg = check_unit_mismatch(df, final_item_name, base_unit)
+    if mismatch_msg:
+        st.info(mismatch_msg)
 
     warn_msg = ""
     if final_item_name in existing_items and preview_unit_price > 0:
@@ -1435,12 +1513,12 @@ def render_entry_manage_view():
             avg_prev = same_unit_hist["기준단가_PHP"].mean()
             ratio = cfg["warn_ratio"]
             if avg_prev > 0 and (preview_unit_price >= avg_prev * ratio or preview_unit_price <= avg_prev / ratio):
-                warn_msg = f"⚠️ 평소 평균({fmt_php(avg_prev, dec)}/{base_unit})과 차이가 큽니다. 단위({unit_val})를 확인해 주세요."
+                warn_msg = f"⚠️ 평소 평균({fmt_php(avg_prev, dec)}/{base_unit})과 차이가 큽니다. 단위({clean_in_unit})를 확인해 주세요."
 
     conv_detail = (
-        f"실제 입력: {fmt_qty(qty_val, unit_val)} · 총 {fmt_php(total_php, dec)}"
-        if unit_val == "박스"
-        else f"실제 입력: {fmt_qty(qty_val, unit_val)} · 총 {fmt_php(total_php, dec)} → {converted_qty:.3f}kg 기준 환산"
+        f"실제 입력: {fmt_qty(qty_val, clean_in_unit)} · 총 {fmt_php(total_php, dec)}"
+        if base_unit != "kg"
+        else f"실제 입력: {fmt_qty(qty_val, clean_in_unit)} · 총 {fmt_php(total_php, dec)} → {converted_qty:.3f}kg 기준 환산"
     )
 
     st.markdown(
@@ -1465,11 +1543,11 @@ def render_entry_manage_view():
             if edit_row is not None
             else f"💾 [{current_store_name}] 저장하기 (1{base_unit} 단가 자동 계산)"
         )
-        if st.button(save_label, use_container_width=True):
+        if st.button(save_label, use_container_width=True, key="btn_save_single"):
             if not final_item_name:
                 st.error("품목 이름을 입력해 주세요.")
             elif converted_qty <= 0 or total_php <= 0:
-                st.error("수량(중량/박스)과 총 지불 금액을 0보다 크게 입력해 주세요.")
+                st.error("수량과 총 지불 금액을 0보다 크게 입력해 주세요.")
             else:
                 if edit_row is not None:
                     idx = df[df["id"] == st.session_state.edit_row_id].index[0]
@@ -1481,7 +1559,7 @@ def render_entry_manage_view():
                         final_item_name,
                         base_unit,
                         qty_val,
-                        unit_val,
+                        clean_in_unit,
                         round(converted_qty, 4),
                         total_php,
                         round(preview_unit_price, 2),
@@ -1500,7 +1578,7 @@ def render_entry_manage_view():
                                 "품목": final_item_name,
                                 "기준단위": base_unit,
                                 "입력수량": qty_val,
-                                "입력단위": unit_val,
+                                "입력단위": clean_in_unit,
                                 "환산수량": round(converted_qty, 4),
                                 "총금액_PHP": total_php,
                                 "기준단가_PHP": round(preview_unit_price, 2),
@@ -1514,9 +1592,191 @@ def render_entry_manage_view():
                 st.rerun()
     with b_col2:
         if edit_row is not None:
-            if st.button("취소", use_container_width=True):
+            if st.button("취소", use_container_width=True, key="btn_cancel_edit"):
                 st.session_state.edit_row_id = None
                 st.rerun()
+
+
+def render_bulk_table_entry(existing_items):
+    """엑셀 표처럼 여러 품목을 한꺼번에 입력하고 저장하는 화면"""
+    global df
+
+    bulk_date = st.date_input("일괄 입고 날짜", value=datetime.now().date(), key="bulk_date")
+    st.caption("표 칸을 더블클릭하거나 눌러서 바로 입력하세요. 품목과 총금액이 0보다 큰 행만 저장됩니다.")
+
+    base_row_count = 6 + st.session_state.bulk_extra_rows
+    template_rows = [
+        {
+            "품목": "",
+            "수량": 0.0,
+            "단위": "kg",
+            "총금액(₱)": 0.0,
+            "규격/비고": "",
+        }
+        for _ in range(base_row_count)
+    ]
+    template_df = pd.DataFrame(template_rows)
+
+    edited_df = st.data_editor(
+        template_df,
+        num_rows="dynamic",
+        use_container_width=True,
+        hide_index=True,
+        key=f"bulk_editor_{current_store}_{st.session_state.bulk_extra_rows}",
+        column_config={
+            "품목": st.column_config.TextColumn(
+                "품목",
+                help="예: 당근, 무, 사과, 배, 양파, 감자",
+                max_chars=40,
+            ),
+            "수량": st.column_config.NumberColumn(
+                "수량",
+                min_value=0.0,
+                step=0.5,
+                format="%.2f",
+            ),
+            "단위": st.column_config.SelectboxColumn(
+                "단위",
+                options=INPUT_UNITS,
+                required=True,
+            ),
+            "총금액(₱)": st.column_config.NumberColumn(
+                "총금액(₱)",
+                min_value=0.0,
+                step=10.0,
+                format="%.1f",
+            ),
+            "규격/비고": st.column_config.TextColumn(
+                "규격/비고",
+                help="예: 10kg/박스, 25kg/포대, 24개입",
+                max_chars=60,
+            ),
+        },
+    )
+
+    if st.button("+ 3행 추가", key="btn_add_bulk_rows"):
+        st.session_state.bulk_extra_rows += 3
+        st.rerun()
+
+    valid_entries = []
+    mismatch_notices = []
+    warn_notices = []
+
+    if edited_df is not None and not edited_df.empty:
+        for idx, row in edited_df.iterrows():
+            raw_item = str(row.get("품목", "") or "").strip()
+            clean_item = " ".join(raw_item.split())
+            qty_v = float(row.get("수량") or 0.0)
+            unit_v = str(row.get("단위") or "kg").strip()
+            price_v = float(row.get("총금액(₱)") or 0.0)
+            memo_v = str(row.get("규격/비고", "") or "").strip()
+
+            if not clean_item and qty_v <= 0 and price_v <= 0:
+                continue
+
+            if clean_item and qty_v > 0 and price_v > 0:
+                b_unit, c_in_unit, conv_qty, u_price = convert_input_to_base(qty_v, unit_v, price_v)
+                if conv_qty > 0 and u_price > 0:
+                    valid_entries.append({
+                        "품목": clean_item,
+                        "기준단위": b_unit,
+                        "입력수량": qty_v,
+                        "입력단위": c_in_unit,
+                        "환산수량": round(conv_qty, 4),
+                        "총금액_PHP": price_v,
+                        "기준단가_PHP": round(u_price, 2),
+                        "비고": memo_v,
+                    })
+
+                    m_msg = check_unit_mismatch(df, clean_item, b_unit)
+                    if m_msg:
+                        mismatch_notices.append(m_msg)
+
+                    if clean_item in existing_items and not df.empty:
+                        same_hist = df[(df["품목"] == clean_item) & (df["기준단위"] == b_unit)]
+                        if not same_hist.empty:
+                            avg_prev = same_hist["기준단가_PHP"].mean()
+                            ratio = cfg["warn_ratio"]
+                            if avg_prev > 0 and (u_price >= avg_prev * ratio or u_price <= avg_prev / ratio):
+                                warn_notices.append(
+                                    f"⚠️ [{clean_item}] {fmt_php(u_price, dec)}/{b_unit} — 평소 평균({fmt_php(avg_prev, dec)}/{b_unit})과 차이가 큽니다."
+                                )
+
+    if valid_entries:
+        st.markdown("##### 💡 환산 단가 미리보기")
+        prev_df = pd.DataFrame([
+            {
+                "품목": e["품목"],
+                "입력": f"{fmt_qty(e['입력수량'], e['입력단위'])} ({fmt_php(e['총금액_PHP'], dec)})",
+                "환산 단가": f"{fmt_php(e['기준단가_PHP'], dec)} / {e['기준단위']}",
+                "비고": e["비고"] or "-",
+            }
+            for e in valid_entries
+        ])
+        st.dataframe(prev_df, use_container_width=True, hide_index=True)
+
+    for n_msg in mismatch_notices:
+        st.info(n_msg)
+    for w_msg in warn_notices:
+        st.warning(w_msg)
+
+    btn_bulk_label = (
+        f"💾 [{current_store_name}] 전체 {len(valid_entries)}건 일괄 저장하기"
+        if valid_entries
+        else f"💾 [{current_store_name}] 일괄 저장하기"
+    )
+    if st.button(btn_bulk_label, type="primary", use_container_width=True, key="btn_save_bulk"):
+        if not valid_entries:
+            st.error("저장할 유효한 행이 없습니다. 품목명, 수량, 총금액을 확인해 주세요.")
+        else:
+            base_ts = int(time.time() * 1000)
+            new_rows_list = []
+            for offset, ent in enumerate(valid_entries):
+                new_rows_list.append({
+                    "id": base_ts + offset,
+                    "날짜": pd.to_datetime(bulk_date),
+                    "품목": ent["품목"],
+                    "기준단위": ent["기준단위"],
+                    "입력수량": ent["입력수량"],
+                    "입력단위": ent["입력단위"],
+                    "환산수량": ent["환산수량"],
+                    "총금액_PHP": ent["총금액_PHP"],
+                    "기준단가_PHP": ent["기준단가_PHP"],
+                    "비고": ent["비고"],
+                })
+            df = pd.concat([df, pd.DataFrame(new_rows_list)], ignore_index=True)
+            save_data(current_store, df)
+            st.session_state.bulk_extra_rows = 0
+            st.success(f"[{current_store_name}] 총 {len(valid_entries)}건이 시트에 일괄 저장되었습니다!")
+            st.rerun()
+
+
+def render_entry_manage_view():
+    global df
+    st.markdown(
+        f'<div style="background:#ECFDF5; border:1px solid #6EE7B7; color:#065F46; '
+        f'padding:8px 12px; border-radius:8px; font-weight:700; font-size:14px; margin-bottom:10px;">'
+        f'🏪 현재 [{current_store_name}] 시세 입력 및 내역 관리 중'
+        f"</div>",
+        unsafe_allow_html=True,
+    )
+
+    existing_items = sorted(df["품목"].dropna().unique().tolist()) if not df.empty else []
+
+    if st.session_state.edit_row_id is not None:
+        entry_mode = "단건 입력"
+    else:
+        entry_mode = st.radio(
+            "입력 방식 선택",
+            ["📊 엑셀 표 일괄 입력", "✏️ 단건 입력"],
+            horizontal=True,
+            label_visibility="collapsed",
+        )
+
+    if "단건" in entry_mode:
+        render_single_entry_form(existing_items)
+    else:
+        render_bulk_table_entry(existing_items)
 
     st.divider()
     st.markdown(f"#### 🕒 [{current_store_name}] 최근 입력 내역 (수정 및 삭제)")
